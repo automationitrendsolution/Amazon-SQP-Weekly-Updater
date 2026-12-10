@@ -35,11 +35,12 @@ duplicates.
 ### 1. Weekly Search Query Performance (SP-API)
 
 ```
-config/asins.txt (60 ASINs)
-      │
+product_categorisation_us_ca_uk_it ── every child + parent ASIN of the marketplace (US: ~2,970),
+      │                                plus config/asins.txt
       ▼
-Amazon SP-API ── 4 reports per week (Amazon allows ~18 ASINs per report), requested together
-      │          Amazon queues them; a run waits up to 22 h and later runs resume the same reports
+Amazon SP-API ── ~18 ASINs per report (US: ~166 reports per week), as a queue: one report is
+      │          requested, waited for and downloaded before the next is requested. After 22 h a
+      │          run stores what it has; the next run (Tue–Fri backups) carries on with the queue
       ▼
 Validate ─────── same week, marketplace and report type; bad rows rejected; batches combined
       │
@@ -175,10 +176,12 @@ The `POWERBI_DB_*` names used by the daily-data project are accepted as well.
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `EXPECTED_ASIN_COUNT` | `60` | Must equal the unique ASINs in `config/asins.txt`, otherwise writing is refused |
+| `SQP_ASIN_SOURCE` | `table` | `table`: every child and parent ASIN of the marketplace in `SQP_ASIN_TABLE`, plus `config/asins.txt`. `file`: `config/asins.txt` only |
+| `SQP_ASIN_TABLE` | `product_categorisation_us_ca_uk_it` | Product table (in `DB_NAME`) with `Child ASIN`, `Parent ASIN`, `MarketPlace` and short names |
+| `EXPECTED_ASIN_COUNT` | `60` | Only with `SQP_ASIN_SOURCE=file`: must equal the unique ASINs in `config/asins.txt`, otherwise writing is refused |
 | `SQP_TIMEZONE` | `America/Los_Angeles` | Decides which week is the latest completed one |
 | `SQP_AVAILABILITY_LAG_DAYS` | `2` | Days after Saturday before a week counts as available |
-| `SQP_POLL_INTERVAL_SECONDS` | `300` | How often a run checks Amazon's report status |
+| `SQP_POLL_INTERVAL_SECONDS` | `60` | How often a run checks the status of the report it is waiting for |
 | `SQP_POLL_TIMEOUT_SECONDS` | `79200` | How long one run waits for Amazon (22 h); the next run resumes |
 | `SQP_MAX_RETRIES` | `6` | Retries for throttled, failing or unreachable SP-API calls |
 
@@ -200,8 +203,12 @@ The `POWERBI_DB_*` names used by the daily-data project are accepted as well.
 | `SQP_DATA_DIR`, `SQP_LOG_DIR` | `data/`, `logs/` | Optional other locations |
 | `LOG_LEVEL` | `INFO` | `DEBUG` for more detail |
 
-The ASIN list is [`config/asins.txt`](config/asins.txt): one `ASIN  product name` per line. Names are for
-reference only and are never written; an ASIN listed twice is requested once.
+The weekly SQP report covers every child and parent ASIN of the marketplace (`US` for
+`ATVPDKIKX0DER`) in `powerbidb.product_categorisation_us_ca_uk_it`, together with
+[`config/asins.txt`](config/asins.txt) (one `ASIN  product name` per line). Values in the table that are
+not ASINs are left out with a warning; an ASIN listed twice is requested once. A new ASIN is inserted with
+its `Child Short Name` (or `Parent Short name`); an ASIN already in `2024BrandAnalytics` keeps its name there.
+Competitor scraping (`--weekly-scrape`) and Top Search Terms still use `config/asins.txt` only.
 
 ---
 
@@ -439,9 +446,9 @@ The existing table and its format are kept: one row per search term and day.
 | `app/sellercentral.py` | Seller Central browser: saved sign-in, page inspection |
 | `app/schema.py` | Report fields and their table columns |
 | `app/schedule.py` | Sunday–Saturday weeks, latest available week, run lock |
-| `app/asins.py` | Reads `config/asins.txt` |
+| `app/asins.py` | Reads the ASINs: the product table (child + parent) and `config/asins.txt` |
 | `app/config.py`, `app/exceptions.py`, `app/logging_config.py` | Settings, exit codes, logging |
-| `config/asins.txt` | The 60 ASINs with their product names |
+| `config/asins.txt` | 60 ASINs always requested, and the ones competitor scraping uses |
 | `deploy/crontab.example` | Cron lines for the Linux server |
 | `deploy/install_task.ps1`, `deploy/install_competitors_task.ps1` | Windows Task Scheduler setup |
 | `data/` (not in git) | Downloaded reports, run state, saved pages, browser session, screenshots |

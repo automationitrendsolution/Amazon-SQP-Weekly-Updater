@@ -48,6 +48,16 @@ MARKETPLACE_ENDPOINTS = {
 }
 
 
+# Marketplace ID -> the code the product table (SQP_ASIN_TABLE) uses in its MarketPlace column.
+MARKETPLACE_CODES = {
+    "ATVPDKIKX0DER": "US", "A2EUQ1WTGCTBG2": "CA", "A1AM78C64UM0Y8": "MX", "A2Q3Y263D00KWC": "BR",
+    "A1F83G8C2ARO7P": "UK", "A1PA6795UKMFR9": "DE", "A13V1IB3VIYZZH": "FR", "APJ6JRA9NG5V4": "IT",
+    "A1RKKUPIHCS9HS": "ES", "A1805IZSGTT6HS": "NL", "A2NODRKZP88ZB9": "SE", "A1C3SOZRARQ6R3": "PL",
+    "A33AVAJ2PDY3EV": "TR", "A2VIGQ35RCS4UG": "AE", "A17E79C6D8DWNP": "SA", "A21TJRUUN4KGV": "IN",
+    "A1VC38T7YXB528": "JP", "A39IBJ37TRP1C6": "AU", "A19VAU5U5O7RUS": "SG",
+}
+
+
 def load_env(path: Path | None = None) -> None:
     """Load .env without overriding variables already set in the shell."""
     load_dotenv(path or PROJECT_ROOT / ".env", override=False)
@@ -107,11 +117,15 @@ class Settings:
     db_password: str | None = field(default=None, repr=False)
     db_name: str = "powerbidb"
     db_table: str = "2024BrandAnalytics"
+    # Which ASINs the SQP report is requested for: "table" = every child and parent ASIN of the
+    # marketplace in ``asin_table`` (plus config/asins.txt), "file" = config/asins.txt only.
+    asin_source: str = "table"
+    asin_table: str = "product_categorisation_us_ca_uk_it"
     # Behaviour
     expected_asin_count: int = 62
     timezone: ZoneInfo = ZoneInfo(DEFAULT_TIMEZONE)
     availability_lag_days: int = 2
-    poll_interval_seconds: int = 300
+    poll_interval_seconds: int = 60
     poll_timeout_seconds: int = 22 * 60 * 60
     max_retries: int = 6
     # Seller Central sign-in (app/sellercentral.py)
@@ -131,6 +145,11 @@ class Settings:
     def report_dir(self) -> Path:
         """Raw report JSON as Amazon sent it."""
         return self.data_dir / "reports"
+
+    @property
+    def marketplace_code(self) -> str | None:
+        """US, CA, UK...: the marketplace as the product table writes it."""
+        return MARKETPLACE_CODES.get(self.marketplace_id or "")
 
     @property
     def state_dir(self) -> Path:
@@ -162,6 +181,13 @@ class Settings:
             raise ConfigurationError(f"Unknown marketplace {self.marketplace_id!r}; set SPAPI_ENDPOINT explicitly")
 
 
+def _asin_source() -> str:
+    source = (_env("SQP_ASIN_SOURCE", "table") or "table").lower()
+    if source not in ("table", "file"):
+        raise ConfigurationError("SQP_ASIN_SOURCE must be 'table' or 'file'")
+    return source
+
+
 def load_settings(env_file: Path | None = None) -> Settings:
     load_env(env_file)
     zone = _env("SQP_TIMEZONE", DEFAULT_TIMEZONE)
@@ -186,10 +212,12 @@ def load_settings(env_file: Path | None = None) -> Settings:
         db_password=_db_env("PASSWORD"),
         db_name=_db_env("NAME", "powerbidb"),
         db_table=_db_env("TABLE", "2024BrandAnalytics"),
+        asin_source=_asin_source(),
+        asin_table=_env("SQP_ASIN_TABLE", "product_categorisation_us_ca_uk_it"),
         expected_asin_count=_env_int("EXPECTED_ASIN_COUNT", 62),
         timezone=timezone,
         availability_lag_days=_env_int("SQP_AVAILABILITY_LAG_DAYS", 2),
-        poll_interval_seconds=_env_int("SQP_POLL_INTERVAL_SECONDS", 300),
+        poll_interval_seconds=_env_int("SQP_POLL_INTERVAL_SECONDS", 60),
         poll_timeout_seconds=_env_int("SQP_POLL_TIMEOUT_SECONDS", 22 * 60 * 60),
         max_retries=_env_int("SQP_MAX_RETRIES", 6),
         sc_email=_env("SELLERCENTRAL_EMAIL") or _env("AMAZON_EMAIL"),

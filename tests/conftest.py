@@ -207,4 +207,5 @@ def project_dirs(tmp_path, monkeypatch):
                  "POWERBI_DB_HOST", "POWERBI_DB_USER", "POWERBI_DB_PASSWORD", "POWERBI_DB_TABLE",
                  "SQP_TIMEZONE", "SQP_AVAILABILITY_LAG_DAYS", "LOG_LEVEL"):
         monkeypatch.setenv(name, "")
+    monkeypatch.setenv("SQP_ASIN_SOURCE", "file")  # tests that use the product table set "table" themselves
     return data

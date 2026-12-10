@@ -209,53 +209,73 @@ class SpApiClient:
     def fetch_sqp(self, asins: list[str], start: date, end: date, save_dir: Path | None = None,
                   state_file: Path | None = None, refetch: bool = False,
                   downloaded_only: bool = False) -> list[ReportResult]:
-        """Request, wait for and download one report per ASIN batch.
+        """Request, wait for and download one report per ASIN batch, as a queue: one batch at a time.
 
-        Amazon can keep an SQP report queued for hours, so a run can be cut off. With
-        ``state_file`` each batch's report ID is recorded as soon as it is created: the next
-        run polls that report instead of queueing a new one, and a batch already downloaded
-        to ``save_dir`` is read from there. ``refetch`` ignores both and asks Amazon again.
-        ``downloaded_only`` returns the downloaded batches and leaves the others out, without
-        calling Amazon.
+        Each batch's report is created, waited for and downloaded before the next batch is requested,
+        so Amazon works on one report of ours at a time instead of queueing them all together.
+
+        Amazon can keep an SQP report queued for hours, so a run can be cut off. With ``state_file``
+        each batch's report ID is recorded as soon as it is created: the next run polls that report
+        instead of queueing a new one, and a batch already downloaded to ``save_dir`` is read from
+        there. ``refetch`` ignores both and asks Amazon again. ``downloaded_only`` returns the
+        downloaded batches and leaves the others out, without calling Amazon.
+
+        When the run's time (SQP_POLL_TIMEOUT_SECONDS) is up, the queue stops: the batches done so far
+        are returned and the rest are left for the next run. A batch whose report fails (FATAL or
+        CANCELLED) is forgotten, so the next run asks again, and the queue goes on with the next batch.
+        Only when nothing at all was downloaded is the timeout or failure raised.
         """
         state = load_state(state_file) if state_file and not refetch else {}
         state.setdefault("batches", {})
-        results: list[ReportResult | None] = []
-        pending: list[tuple[int, list[str], str, dict]] = []  # (position, batch, report_id, entry)
-        # First every batch gets its report, all requested at once: Amazon queues them together,
-        # so the run waits about as long as for one report, not four times as long.
-        for batch in batch_asins(asins):
+        batches = batch_asins(asins)
+        results: list[ReportResult] = []
+        failures: list[ReportFailed] = []
+        stopped: ReportTimeout | None = None
+        failed_in_a_row = 0
+        deadline = time.monotonic() + self.settings.poll_timeout_seconds
+        for number, batch in enumerate(batches, start=1):
             key = " ".join(batch)
             entry = state["batches"].setdefault(key, {})
             cached = None if refetch else _cached_report(save_dir, start, end, batch, entry)
             if cached:
-                log.info("Using downloaded report %s for %d ASINs (%s)", cached.report_id, len(batch),
-                         cached.raw_path.name)
+                log.info("Queue %d/%d: using downloaded report %s for %d ASINs (%s)", number, len(batches),
+                         cached.report_id, len(batch), cached.raw_path.name)
                 results.append(cached)
                 continue
             if downloaded_only:
                 log.warning("Left out: %d ASINs not downloaded yet (%s)", len(batch),
                             f"report {entry['report_id']} pending" if entry.get("report_id") else "not requested")
                 continue
+            if stopped:
+                continue
             report_id = entry.get("report_id")
             if report_id:
-                log.info("Resuming report %s for %d ASINs, %s..%s", report_id, len(batch), start, end)
+                log.info("Queue %d/%d: resuming report %s for %d ASINs, %s..%s", number, len(batches), report_id,
+                         len(batch), start, end)
             else:
                 report_id = self.create_report(batch, start, end)
+                log.info("Queue %d/%d: report %s requested", number, len(batches), report_id)
                 entry.clear()
                 entry["report_id"] = report_id
                 _save_batch(state_file, key, entry)
-            pending.append((len(results), batch, report_id, entry))
-            results.append(None)
-
-        deadline = time.monotonic() + self.settings.poll_timeout_seconds
-        for position, batch, report_id, entry in pending:
-            key = " ".join(batch)
             try:
                 document_id = self.wait_for_report(report_id, deadline)
-            except ReportFailed:
+            except ReportTimeout as exc:  # kept in the state file: the next run polls the same report
+                log.warning("Queue %d/%d: %s; the queue stops here and the next run carries on", number,
+                            len(batches), exc)
+                stopped = exc
+                continue
+            except ReportFailed as exc:
                 _save_batch(state_file, key, None)  # the next run asks Amazon again
-                raise
+                state["batches"].pop(key, None)
+                log.error("Queue %d/%d: %s; %d ASINs left out, going on with the next batch: %s", number,
+                          len(batches), exc, len(batch), key)
+                failures.append(exc)
+                failed_in_a_row += 1
+                if failed_in_a_row >= 3 and not results:
+                    raise  # three failures and nothing else: the week itself is the problem
+                continue
+            failed_in_a_row = 0
             raw = self.download_document(document_id)
             raw_path = None
             if save_dir:
@@ -266,11 +286,21 @@ class SpApiClient:
                 payload = json.loads(raw)
             except json.JSONDecodeError as exc:
                 raise SpApiError(f"Report {report_id} document is not valid JSON: {exc}") from exc
-            log.info("Downloaded report %s (document %s, %d bytes)", report_id, document_id, len(raw))
+            log.info("Queue %d/%d: downloaded report %s (document %s, %d bytes)", number, len(batches), report_id,
+                     document_id, len(raw))
             entry.update(document_id=document_id, raw=raw_path.name if raw_path else None)
             _save_batch(state_file, key, entry)
-            results[position] = ReportResult(report_id, document_id, batch, payload, raw_path)
-        return [r for r in results if r is not None]
+            results.append(ReportResult(report_id, document_id, batch, payload, raw_path))
+        if not results and not downloaded_only:
+            if stopped:
+                raise stopped
+            if failures:
+                raise failures[0]
+        done = sum(len(r.asins) for r in results)
+        log.info("Queue: %d of %d batches downloaded (%d of %d ASINs)%s%s", len(results), len(batches), done,
+                 len(asins), f", {len(failures)} failed" if failures else "",
+                 ", stopped at the time limit" if stopped else "")
+        return results
 
 
 # --------------------------------------------------------------------------- run state

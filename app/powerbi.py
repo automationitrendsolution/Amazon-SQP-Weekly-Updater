@@ -278,7 +278,8 @@ def _names(cur, settings: Settings, asins: list[str]) -> dict[str, str]:
     return {str(row["asin"]).strip().upper(): row["name"] for row in cur.fetchall()}
 
 
-def _plan(cur, settings: Settings, week: WeekReport, lock: bool = False) -> WeekPlan:
+def _plan(cur, settings: Settings, week: WeekReport, lock: bool = False,
+          new_names: dict[str, str] | None = None) -> WeekPlan:
     for record in week.parsed.records:
         for name in schema.PRICE_FIELDS:
             currency = record.get(f"{name}_currency")
@@ -296,7 +297,9 @@ def _plan(cur, settings: Settings, week: WeekReport, lock: bool = False) -> Week
         existing[(str(row["asin"]).strip().upper(), normalize_query(str(row["search_query"])))].append(row)
         plan.existing_rows += 1
 
-    names = _names(cur, settings, week.returned) if week.returned else {}
+    # The name on the ASIN's newest row wins; ``new_names`` (product table short names) only name
+    # ASINs the table has no row for yet.
+    names = {**(new_names or {}), **(_names(cur, settings, week.returned) if week.returned else {})}
     report_keys = {(r["asin"], r["search_query_normalized"]) for r in week.parsed.records}
     # Earlier loads stored some queries with their special characters turned into "?" ("24”x13”" became
     # "24??13??"), so the text cannot match. Such a row is the same query when it is the only row of that
@@ -354,16 +357,17 @@ def _plan(cur, settings: Settings, week: WeekReport, lock: bool = False) -> Week
     return plan
 
 
-def plan_week(settings: Settings, week: WeekReport) -> WeekPlan:
+def plan_week(settings: Settings, week: WeekReport, new_names: dict[str, str] | None = None) -> WeekPlan:
     """Read-only: what writing the week would insert and update. Changes nothing."""
     with connect(settings, read_only=True) as conn:
         with conn.cursor() as cur:
-            plan = _plan(cur, settings, week)
+            plan = _plan(cur, settings, week, new_names=new_names)
         conn.rollback()
     return plan
 
 
-def write_week(settings: Settings, week: WeekReport, insert: bool = True) -> WeekPlan:
+def write_week(settings: Settings, week: WeekReport, insert: bool = True,
+               new_names: dict[str, str] | None = None) -> WeekPlan:
     """Update and insert the week in one transaction; anything unexpected rolls it all back.
 
     ``insert=False`` changes existing rows only: the planned inserts stay in the plan, unwritten.
@@ -375,7 +379,7 @@ def write_week(settings: Settings, week: WeekReport, insert: bool = True) -> Wee
         try:
             conn.begin()
             with conn.cursor() as cur:
-                plan = _plan(cur, settings, week, lock=True)
+                plan = _plan(cur, settings, week, lock=True, new_names=new_names)
                 repairs = [(row_id, values) for row_id, _, values in plan.repairs]
                 for row_id, changes in [*((i, c) for i, c, _ in plan.updates), *repairs]:
                     assignments = ", ".join(f"{quote(c)} = %s" for c in changes)

@@ -2,8 +2,10 @@
 """Amazon SQP weekly updater -- Brand Analytics "Search Query Performance", command-line entry point.
 
 Requests Amazon's weekly SQP report (SP-API, report type
-GET_BRAND_ANALYTICS_SEARCH_QUERY_PERFORMANCE_REPORT) for the ASINs in
-config/asins.txt, checks it, and writes it to powerbidb.2024BrandAnalytics: rows of the
+GET_BRAND_ANALYTICS_SEARCH_QUERY_PERFORMANCE_REPORT) for every child and parent ASIN of the
+marketplace in powerbidb.product_categorisation_us_ca_uk_it plus config/asins.txt
+(SQP_ASIN_SOURCE=file: config/asins.txt only), one report at a time in a queue, checks it,
+and writes it to powerbidb.2024BrandAnalytics: rows of the
 week that match (ASIN, search query) are updated, new ones inserted, nothing deleted, in one
 transaction. ``--inspect`` and dry runs read the table only (read-only session).
 
@@ -42,7 +44,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True  # no __pycache__ folders in the project; set before app/ is imported
 
 from app import __version__, powerbi, report, spapi
-from app.asins import AsinList, load_asin_list
+from app.asins import AsinList, load_asin_list, load_asin_table
 from app.config import Settings, load_settings
 from app.exceptions import ConfigurationError, DatabaseError, PipelineError
 from app.logging_config import append_run, configure_logging, get_logger
@@ -379,7 +381,8 @@ def _status(settings: Settings) -> tuple[int, str]:
 
     from app import competitors
 
-    asins = load_asin_list(settings.asin_file).asins
+    asins = load_asin_list(settings.asin_file).asins  # competitor scraping: config/asins.txt only
+    sqp_asins = load_asin_table(settings).asins if settings.asin_source == "table" else asins
     table, comp = schema_quote(settings.db_table), f"`{competitors.TABLE}`"
     first = settings.sc_competitors_from + dt.timedelta(days=6)
     _, newest = latest_completed_week(today_in(settings.timezone), settings.availability_lag_days)
@@ -445,7 +448,7 @@ def _status(settings: Settings) -> tuple[int, str]:
         last_load = f", last stored {marker['at']} ({marker['loaded_pages']} pages)" if marker else ""
         lines += [
             f"{label} {end.year}  {start}..{end}",
-            f"  2024BrandAnalytics (SP-API):  {sqp['n']} rows, {sqp['a']} of {len(asins)} ASINs, {sqp_dups} duplicates",
+            f"  2024BrandAnalytics (SP-API):  {sqp['n']} rows, {sqp['a']} of {len(sqp_asins)} ASINs, {sqp_dups} duplicates",
             f"    {sqp_verdict}",
             f"  BrandAnalytics_Competitor:    {cmp['n']} rows, {cmp['a']} ASINs, {cmp['k']} keywords, "
             f"{cmp_dups} duplicates{last_load}",
@@ -539,7 +542,16 @@ def _week(args: argparse.Namespace, settings: Settings, logger) -> tuple[dt.date
 
 
 def _asin_set(args: argparse.Namespace, settings: Settings, logger) -> AsinList:
-    """The ASINs to request; --apply needs the unique count to equal EXPECTED_ASIN_COUNT."""
+    """The ASINs to request. From the product table (SQP_ASIN_TABLE, the default): every child and parent
+    ASIN of the marketplace plus config/asins.txt; values that are not ASINs are left out with a warning.
+    From config/asins.txt (SQP_ASIN_SOURCE=file): --apply needs the unique count to equal EXPECTED_ASIN_COUNT."""
+    if settings.asin_source == "table":
+        asin_list = load_asin_table(settings)
+        logger.info("%s: %d rows, %d unique child/parent ASINs", asin_list.path.name, asin_list.lines,
+                    len(asin_list.asins))
+        for number, text in asin_list.invalid:
+            logger.warning("%s row %d: %s is not an ASIN; left out", settings.asin_table, number, text)
+        return asin_list
     asin_list = load_asin_list(settings.asin_file)
     for line in asin_list.summary(settings.expected_asin_count):
         logger.info("%s", line)
@@ -569,8 +581,9 @@ def _update_week(args: argparse.Namespace, settings: Settings, logger) -> tuple[
                        start, end, manual["how"], manual["at"])
         return 0, f"{start}..{end} written by hand, left alone"
     asin_list = _asin_set(args, settings, logger)
-    logger.info("requesting %s..%s, marketplace %s, %d ASINs in %d report(s)", start, end, settings.marketplace_id,
-                len(asin_list.asins), len(batch_asins(asin_list.asins)))
+    logger.info("requesting %s..%s, marketplace %s, %d ASINs in %d report(s), one at a time", start, end,
+                settings.marketplace_id, len(asin_list.asins), len(batch_asins(asin_list.asins)))
+    new_names = {asin: names[0] for asin, names in asin_list.names.items() if names}
     client = spapi.SpApiClient(settings)
     results = client.fetch_sqp(asin_list.asins, start, end, save_dir=settings.report_dir, state_file=state_file,
                                refetch=args.refetch, downloaded_only=args.downloaded_only)
@@ -598,7 +611,7 @@ def _update_week(args: argparse.Namespace, settings: Settings, logger) -> tuple[
         return 7, summary + " not written"
 
     if args.dry_run:
-        plan = powerbi.plan_week(settings, week)
+        plan = powerbi.plan_week(settings, week, new_names)
         plan_file = _save_plan(plan, week, settings)
         notes = [f"--no-insert: the {len(plan.inserts)} insert(s) will be skipped"] if args.no_insert else []
         print("\n".join([*plan.summary(), *notes, f"plan: {plan_file}",
@@ -608,8 +621,8 @@ def _update_week(args: argparse.Namespace, settings: Settings, logger) -> tuple[
         return 0, f"{summary} dry-run insert={len(plan.inserts)} update={len(plan.updates)} repair={len(plan.repairs)}"
 
     insert = not args.no_insert
-    plan = powerbi.write_week(settings, week, insert=insert)
-    check = powerbi.plan_week(settings, week)  # read back: nothing may be left to change
+    plan = powerbi.write_week(settings, week, insert=insert, new_names=new_names)
+    check = powerbi.plan_week(settings, week, new_names)  # read back: nothing may be left to change
     left = len(check.updates) + len(check.repairs) + (len(check.inserts) if insert else 0)
     if left:
         raise DatabaseError(f"{start}..{end} was written, but reading it back still shows {left} change(s); "
