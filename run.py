@@ -408,7 +408,11 @@ def _status(settings: Settings) -> tuple[int, str]:
 
         state = spapi.load_state(spapi.state_file(settings.state_dir, start, end))
         pending = [b for b in state.get("batches", {}).values() if not b.get("document_id")]
-        if state.get("written"):
+        missing_asins = _not_written(state["written"], sqp_asins) if state.get("written") else []
+        if state.get("written") and missing_asins:
+            sqp_verdict = (f"PARTLY - written {state['written']['at']} for an earlier ASIN set; "
+                           f"{len(missing_asins)} of {len(sqp_asins)} requested ASINs not in it (the next run adds them)")
+        elif state.get("written"):
             sqp_verdict = f"OK - written and verified {state['written']['at']}"
         elif state.get("manual"):
             sqp_verdict = f"OK - written by hand {state['manual']['at']} ({state['manual']['how']})"
@@ -573,14 +577,19 @@ def _update_week(args: argparse.Namespace, settings: Settings, logger) -> tuple[
     state_file = spapi.state_file(settings.state_dir, start, end)
     previous = spapi.load_state(state_file)
     written, manual = previous.get("written"), previous.get("manual")
-    if args.weekly and args.apply and written and not args.refetch:
-        logger.info("%s..%s was already written on %s; nothing to do", start, end, written["at"])
-        return 0, f"{start}..{end} already written"
     if args.weekly and args.apply and manual:
         logger.warning("%s..%s was written by hand (%s on %s); scheduled runs leave it alone: use --period",
                        start, end, manual["how"], manual["at"])
         return 0, f"{start}..{end} written by hand, left alone"
     asin_list = _asin_set(args, settings, logger)
+    if args.weekly and args.apply and written and not args.refetch:
+        not_written = _not_written(written, asin_list.asins)
+        if not not_written:
+            logger.info("%s..%s was already written on %s; nothing to do", start, end, written["at"])
+            return 0, f"{start}..{end} already written"
+        logger.info("%s..%s was written on %s for %s ASINs; %d requested ASINs are not in it: going on with them",
+                    start, end, written["at"], len(written.get("asins") or []) or "an earlier set of",
+                    len(not_written))
     logger.info("requesting %s..%s, marketplace %s, %d ASINs in %d report(s), one at a time", start, end,
                 settings.marketplace_id, len(asin_list.asins), len(batch_asins(asin_list.asins)))
     new_names = {asin: names[0] for asin, names in asin_list.names.items() if names}
@@ -638,7 +647,8 @@ def _update_week(args: argparse.Namespace, settings: Settings, logger) -> tuple[
         state = spapi.load_state(state_file)
         state["written"] = {"at": f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}", "inserted": inserted,
                             "updated": len(plan.updates), "repaired": len(plan.repairs),
-                            "rows": len(week.parsed.records), "reports": week.report_ids}
+                            "rows": len(week.parsed.records), "reports": week.report_ids,
+                            "asins": sorted(week.requested)}
         spapi.save_state(state_file, state)
     notes = [f"--no-insert: {len(plan.inserts)} new search queries not inserted"] if not insert else []
     notes += [f"left out until their report is downloaded: {len(left_out)} ASINs"] if left_out else []
@@ -646,6 +656,13 @@ def _update_week(args: argparse.Namespace, settings: Settings, logger) -> tuple[
                      f"{check.existing_rows} rows for {check.reporting_date:%Y-%m-%d}, nothing left to change"]))
     return 0, (f"{summary} inserted={inserted} updated={len(plan.updates)} repaired={len(plan.repairs)} "
                f"unchanged={plan.unchanged}" + (f" left_out={len(left_out)}" if left_out else ""))
+
+
+def _not_written(written: dict, asins: list[str]) -> list[str]:
+    """The ASINs of ``asins`` a week's "written" record does not cover. A record from before the ASINs were
+    recorded (the 60 of config/asins.txt) covers none: the scheduled run goes on and completes the week."""
+    done = set(written.get("asins") or [])
+    return [a for a in asins if a not in done]
 
 
 def _save_records(week: report.WeekReport, settings: Settings) -> Path:

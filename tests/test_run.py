@@ -144,6 +144,22 @@ def test_apply_writes_reads_back_and_weekly_then_skips_the_week(fake_amazon, fak
     assert len(fake_amazon["batches"]) == 1 and len(fake_table.rows) == 60
 
 
+def test_a_week_written_for_fewer_asins_is_completed_by_the_next_scheduled_run(fake_amazon, fake_table,
+                                                                             monkeypatch, capsys):
+    from app import spapi as spapi_module
+    monkeypatch.setenv("EXPECTED_ASIN_COUNT", "60")
+    monkeypatch.setattr(run, "today_in", lambda tz: dt.date(2026, 10, 21))  # latest week: 11-17 Oct
+    settings = run.load_settings()
+    state = spapi_module.state_file(settings.state_dir, dt.date(2026, 10, 11), dt.date(2026, 10, 17))
+    # Written by the old code: no ASIN list in the record.
+    spapi_module.save_state(state, {"written": {"at": "2026-12-08 15:30:00", "rows": 600}})
+    assert run.main(["--weekly", "--apply"]) == 0
+    assert len(fake_amazon["batches"]) == 1 and len(fake_table.rows) == 60  # not skipped
+    assert len(spapi_module.load_state(state)["written"]["asins"]) == 60
+    assert run.main(["--weekly", "--apply"]) == 0  # now it covers every ASIN: skipped
+    assert len(fake_amazon["batches"]) == 1
+
+
 def test_scheduled_runs_leave_a_week_written_by_hand_without_inserts_alone(fake_amazon, fake_table, monkeypatch,
                                                                            capsys):
     monkeypatch.setenv("EXPECTED_ASIN_COUNT", "60")
@@ -266,7 +282,9 @@ def test_status_reports_both_tables_week_by_week(monkeypatch, capsys):
     monkeypatch.setattr(competitors, "queries_for_week", lambda *a, **k: {"B0TESTAAAA": ["q"]})
     state = settings.state_dir / "sqp_2026-10-18_2026-10-24.json"
     state.parent.mkdir(parents=True, exist_ok=True)
-    state.write_text(json.dumps({"batches": {}, "written": {"at": "2026-10-27 10:26:56"}}), encoding="utf-8")
+    asins = run.load_asin_list(settings.asin_file).asins
+    state.write_text(json.dumps({"batches": {}, "written": {"at": "2026-10-27 10:26:56", "asins": asins}}),
+                     encoding="utf-8")
     folder = settings.data_dir / "sellercentral" / "2026-10-24"
     folder.mkdir(parents=True)
     (folder / "B0TESTAAAA_q.json").write_text('{"search_query": "q"}', encoding="utf-8")
@@ -276,6 +294,11 @@ def test_status_reports_both_tables_week_by_week(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "Week 43 2026" in out and "OK - written and verified 2026-10-27 10:26:56" in out
     assert "OK - all 1 pages scraped and stored" in out and "All weeks complete." in out
+
+    # Written by the old code for 60 ASINs, before the ASIN list was recorded: not complete.
+    state.write_text(json.dumps({"batches": {}, "written": {"at": "2026-10-27 10:26:56"}}), encoding="utf-8")
+    assert run.main(["--status"]) == 0
+    assert "PARTLY - written 2026-10-27 10:26:56 for an earlier ASIN set" in capsys.readouterr().out
 
 
 def test_status_is_read_only():
